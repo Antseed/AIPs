@@ -80,6 +80,7 @@ those specifications are proposed, debated, and finalized.
 | [4](AIPS/aip-4.md) | Proof-Carrying Wash-Trading Enforcement | Standards Track | Final |
 | [5](AIPS/aip-5.md) | Model Routing Peers | Standards Track | Draft |
 | [6](AIPS/aip-6.md) | Referrals and Client Attribution | Standards Track | Review |
+| [7](AIPS/aip-7.md) | Stake-Backed Usage Limit for Rewards | Standards Track | Draft |
 
 ## Validation
 
