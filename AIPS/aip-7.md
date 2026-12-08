@@ -1,7 +1,7 @@
 ---
 aip: 7
 title: Stake-Backed Usage Limit for Rewards
-description: An optional policy that keeps the usage a seller pool is rewarded for in proportion to its committed stake, with an optional rule that favours buyers who use several sellers.
+description: An optional policy that keeps the usage a seller pool is rewarded for in proportion to its committed stake.
 author: Shahaf Antwarg (@kotevcode)
 discussions-to: https://github.com/Antseed/antseed/pull/1983
 status: Draft
@@ -19,15 +19,10 @@ is rewarded for has no relation to the stake committed behind it, and the
 network has few settings with which to balance rewards as it grows.
 
 This AIP specifies `AntseedStakeBackedUsagePolicy`, an optional points
-modifier that adds two balancing mechanisms:
-
-1. **Pool limit.** A pool is rewarded for at most `capacity × committed stake`
-   points per epoch. Capacity follows the network's own rewarded usage per
-   committed ANTS in the previous epoch. Usage above the limit still settles
-   and pays the seller; it earns no points.
-2. **Other-sellers rule (off by default).** A buyer's rewarded points with one
-   pool may not exceed a multiple of its rewarded points with all other pools,
-   plus a free allowance.
+modifier that adds one balancing mechanism: a pool is rewarded for at most
+`capacity × committed stake` points per epoch. Capacity follows the network's
+own rewarded usage per committed ANTS in the previous epoch. Usage above the
+limit still settles and pays the seller; it earns no points.
 
 The policy changes no existing contract. It is registered in the points policy
 registry and then enabled by its own owner.
@@ -55,8 +50,8 @@ bootstrapping. As usage and stake grow, three things become worth normalizing:
 - **The network needs more settings.** The current reward path has few
   parameters, and changing its shape means replacing a contract. A policy in
   the modifier registry adds a small set of bounded settings (a capacity
-  multiple, a commitment period, and an optional rule for how buyer usage is
-  spread across sellers) that can be tuned or switched off without a
+  multiple, a commitment period, and a minimum, a ceiling and a per-epoch
+  change bound for capacity) that can be tuned or switched off without a
   migration.
 
 The mechanism is general and rule-based. It applies to every pool in the same
@@ -86,8 +81,8 @@ change pool weight.
 | `capacityMultipleBps` | Capacity as a multiple of the network average. | 1× to 100×. |
 | `commitmentEpochs` | How long stake must remain locked to count. | Under 104. |
 | `minCapacityPointsPerAnts` | Lowest capacity per committed ANTS. | MUST be positive while enabled. At most 128 bits. |
-| `otherSellersMultipleBps` | Multiple for the other-sellers rule. `0` turns the rule off. | At most 100×. |
-| `buyerFreePoints` | Points a buyer can earn with one pool before the other-sellers rule applies. | MUST be positive while the rule is on. At most 128 bits. |
+| `maxCapacityPointsPerAnts` | Highest capacity per committed ANTS. | 0 means no ceiling. Otherwise at least the minimum, at most 128 bits. |
+| `maxCapacityChangeBps` | How far capacity may move from the previous epoch's capacity, up or down. | 0 means no bound. At most 100%. |
 
 Settings are changed by the owner through `setConfig` and apply to the next
 settlement. Ownership is two-step.
@@ -115,11 +110,16 @@ totals.
 For epoch `e`:
 
 ```
-capacity(e) = max(
-  capacityMultiple × rewarded seller points(e − 1) / network committed stake(e − 1),
-  minCapacityPointsPerAnts
-)
+network figure(e) = capacityMultiple × rewarded seller points(e − 1) / network committed stake(e − 1)
+
+capacity(e) = network figure(e),
+  kept within ± maxCapacityChangeBps of capacity(e − 1) when that setting is not 0,
+  then kept between minCapacityPointsPerAnts and maxCapacityPointsPerAnts
 ```
+
+`capacity(e − 1)` is the figure stored for that epoch. If none was stored, it
+is the network figure for that epoch within the minimum and the ceiling, so
+the change bound holds from epoch to epoch only while every epoch is stored.
 
 Capacity uses no price feed. `checkpointCapacity()` is permissionless and
 stores the figure for the current epoch; the first call in an epoch sets it
@@ -139,23 +139,6 @@ integer rounding.
 
 A settlement is rewarded up to the room left under the limit. Points above it
 are dropped. Buyer and seller points are reduced by the same ratio.
-
-### Other-sellers rule
-
-While `otherSellersMultipleBps` is not zero, for buyer `b` and pool `p`:
-
-```
-allowed(b, p) = otherSellersMultiple × lifetime rewarded points of b with all pools other than p
-              + buyerFreePoints
-```
-
-A settlement is rewarded up to `allowed(b, p)` less the buyer's lifetime
-rewarded points with `p`. Both figures come from the usage accounting
-contract, which counts rewarded points only, so points this policy drops do
-not count on either side.
-
-A settlement is rewarded up to the smaller of the pool room and the buyer
-room.
 
 ### Installation
 
@@ -178,10 +161,6 @@ This AIP separates acceptance from activation.
 - The policy SHOULD be enabled when rewarded usage has drifted far from
   committed stake across pools, or when epoch-to-epoch reward shares become
   unstable enough to need a balancing mechanism.
-- The pool limit and the other-sellers rule are enabled separately. The
-  other-sellers rule SHOULD stay off unless the pool limit alone does not
-  give the balance wanted, because it also lowers rewards for buyers who use
-  a single seller (see Rationale).
 - Parameter values are not part of this AIP. They MUST be announced together
   with the decision to enable, with the reasoning and the expected effect on
   existing pools, before the change is made.
@@ -213,19 +192,30 @@ fraction `f` of the network's committed stake can have at most about
 `capacityMultiple × f` of the network's usage rewarded, whatever its usage.
 The limit itself is an absolute number of points set from the previous epoch.
 
+### Why capacity has a ceiling and a change bound
+
+Capacity is derived from the rewarded usage it limited one epoch earlier, so
+the two feed each other. A pool that fills its limit every epoch adds to the
+next epoch's capacity, and if `capacityMultiple × f × m` reaches 1, where `m`
+is the multiplier the other points modifiers give that pool (up to 1.5 with
+the verification bonus), capacity grows every epoch without settling. In the
+other direction, when most pools are at their limit and part of the network's
+stake has no usage, capacity falls every epoch until it reaches the minimum.
+
+The ceiling bounds the first case whatever the product is, and also bounds
+the first enabled epoch, whose capacity comes from an epoch that had no
+limit. The change bound slows both cases to a known rate, so a single unusual
+epoch moves the next limit by a set amount at most. Both are optional so that
+the mechanism can be enabled in its simplest form.
+
+Parameter choices SHOULD keep `capacityMultiple × f × m` well below 1 for the
+largest pool, and for any group of pools likely to act together.
+
 ### Why commitment is required
 
 Capacity is meant to reflect long-term commitment to a seller. Counting only
 stake that stays locked for `commitmentEpochs` ties rewarded usage to capital
 that is committed for that long, and gives longer locks a concrete role.
-
-### Why the other-sellers rule is separate and off by default
-
-A network is healthier when buyers use several sellers: usage is spread, and
-no pool's rewards rest on a handful of wallets. The rule rewards that pattern
-by tying what a buyer earns with one pool to what it earns with the others.
-It also lowers rewards for a buyer who is loyal to one seller. That cost is
-real, so the rule is a separate setting and is not part of the default.
 
 ### Alternatives considered
 
@@ -235,13 +225,10 @@ real, so the rule is a separate setting and is not part of the default.
 - **Slower growth of rewarded usage from epoch to epoch.** Smooths a sudden
   rise but also holds back a seller with real, fast growth, and it does not
   relate usage to stake.
-- **Requiring more distinct sellers per buyer, or a bonus for spreading
-  usage.** Buyers with one or two sellers lose the most, and a count of
-  sellers is a coarser measure than the share of usage. The multiple already
-  allows a stricter share if it is ever wanted.
-- **Per-epoch buyer figures instead of lifetime totals.** The accounting
-  contract does not expose a buyer's per-pool usage per epoch, and this AIP
-  changes no existing contract.
+- **A rule tying a buyer's rewards with one seller to its usage with other
+  sellers.** It lowers rewards for buyers who use a single seller, and it
+  counts wallets and pools, not owners, so it adds little that the pool limit
+  does not already give. A buyer-side rule can be proposed separately.
 - **Relying on the existing modifiers alone.** Verification and wash-trading
   proofs act on specific sellers once evidence exists. They are complementary:
   this policy is a general rule that applies to every pool and needs no
@@ -259,9 +246,7 @@ When enabled:
 - a pool running above `capacityMultiple ×` the network average is rewarded up
   to its limit until it attracts more committed stake;
 - a seller with no committed stake earns no points;
-- other pools keep their weight;
-- with the other-sellers rule on, usage from buyers that use a single seller
-  earns the free allowance only.
+- other pools keep their weight.
 
 Settlement, payouts and fees are not affected in any case.
 
@@ -272,6 +257,8 @@ and scenario tests against the real seller pools, seller registry, usage
 accounting and points policy registry. They cover, among others:
 
 - capacity following the network ratio, and the minimum;
+- the ceiling and the change bound, including capacity over many epochs in
+  which every pool fills its limit;
 - no rewarded usage without committed stake; short locks counting for nothing;
 - splitting a stake across many pools giving the same total;
 - moving stake between pools, and staking then withdrawing early;
@@ -280,9 +267,6 @@ accounting and points policy registry. They cover, among others:
 - other modifiers, before or after the policy, keeping their bonus, penalty
   and zero at the limit, and the total not depending on how usage is split;
 - usage booked before the first rewarded epoch;
-- the other-sellers rule: off by default, the free allowance, many wallets
-  using one seller, a buyer with usage elsewhere, and buyers alternating
-  between two pools;
 - the install guard and the fail-open behaviour.
 
 ## Reference Implementation
@@ -295,15 +279,16 @@ accounting and points policy registry. They cover, among others:
 - **The policy bounds rewarded usage, not reward share.** A pool with a large
   committed stake at a long lock still earns in proportion to usage × pool
   power on the usage its stake backs. The share estimate assumes steady
-  network usage and stops holding once `capacityMultiple × f` reaches 1.
-- **The other-sellers rule counts wallets and pools, not owners.** Buyers
-  that alternate between two pools satisfy it, and the free allowance applies
-  per wallet per pool. It is a balancing rule, not a proof that usage is
-  independent.
+  network usage and stops holding once `capacityMultiple × f`, times the
+  multiplier the other modifiers give that pool, reaches 1.
+- **Capacity feeds back on itself.** Without a ceiling or a change bound,
+  capacity can grow without settling once that product reaches 1, and can
+  fall to the minimum when most pools are at their limit. The change bound
+  relies on `checkpointCapacity()` being called each epoch; an epoch nobody
+  stored is recomputed without it.
 - **Effect on existing participants.** A pool with usage far above the
-  network average is limited until it attracts stake, and with the
-  other-sellers rule on, a buyer who uses a single seller earns little. This
-  is why activation is conditional and the two rules are separate.
+  network average is limited until it attracts stake. This is why activation
+  is conditional.
 - **Stake figures are aggregate.** Positions are not matched one by one, so
   spare lock time on a long position can stand behind a shorter one, and
   stake scheduled to arrive counts toward the stake active later. A position
