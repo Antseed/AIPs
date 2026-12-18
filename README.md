@@ -81,6 +81,7 @@ those specifications are proposed, debated, and finalized.
 | [5](AIPS/aip-5.md) | Model Routing Peers | Standards Track | Draft |
 | [6](AIPS/aip-6.md) | Referrals and Client Attribution | Standards Track | Review |
 | [7](AIPS/aip-7.md) | Stake-Backed Usage Limit for Rewards | Standards Track | Draft |
+| [8](AIPS/aip-8.md) | Pool Power Cap | Standards Track | Draft |
 
 ## Validation
 
