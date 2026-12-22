@@ -4,8 +4,7 @@ title: Stake-Backed Usage Limit for Rewards
 description: An optional policy that caps the points a seller pool earns per epoch at a set rate per ANTS of stake committed to it.
 author: Shahaf Antwarg (@kotevcode)
 discussions-to: https://github.com/Antseed/antseed/pull/1983
-status: Last Call
-last-call-deadline: 2026-12-21
+status: Final
 type: Standards Track
 category: Contracts
 created: 2026-12-07
