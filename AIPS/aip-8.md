@@ -4,7 +4,7 @@ title: Pool Power Cap
 description: An optional policy that counts a seller pool's power only up to a set share of the network's total pool power.
 author: Shahaf Antwarg (@kotevcode)
 discussions-to: https://github.com/Antseed/antseed/pull/2057
-status: Draft
+status: Final
 type: Standards Track
 category: Contracts
 created: 2026-12-17
