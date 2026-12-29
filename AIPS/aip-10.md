@@ -3,7 +3,7 @@ aip: 10
 title: Move Weight Penalty
 description: Sets the seller pools' existing move penalty so that a position moved to another pool keeps its principal and loses a tenth of its reward weight.
 author: Shahaf Antwarg (@kotevcode)
-discussions-to: https://github.com/Antseed/AIPs/pulls
+discussions-to: https://github.com/Antseed/AIPs/pull/24
 status: Draft
 type: Standards Track
 category: Economics
