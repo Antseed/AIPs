@@ -123,6 +123,15 @@ a move pays when the new pool is expected to earn the position more than
 about 11% above the old one over that time. A short-lived difference between
 pools does not clear that; a lasting one does.
 
+For a max-locked position the cost is larger, and a staker should price it
+that way. The position has to disable max lock to move, and max lock enabled
+again afterwards is computed on the reduced weight. The reduction therefore
+lasts for as long as the position stays max-locked, which has no end date,
+and not for a remaining lock of known length. The only way back to full
+weight is to disable max lock, wait out the full 104-epoch countdown, withdraw
+and stake anew. Repeated moves compound: two moves leave 81% of the original
+weight and three leave 72.9%.
+
 A lower value leaves the epoch-to-epoch chase profitable. A much higher one
 would hold stakers in a pool whose seller has stopped serving them well, which
 is the opposite of what stake is for.
