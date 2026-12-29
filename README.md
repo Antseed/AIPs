@@ -82,6 +82,7 @@ those specifications are proposed, debated, and finalized.
 | [6](AIPS/aip-6.md) | Referrals and Client Attribution | Standards Track | Review |
 | [7](AIPS/aip-7.md) | Stake-Backed Usage Limit for Rewards | Standards Track | Final |
 | [8](AIPS/aip-8.md) | Pool Power Cap | Standards Track | Final |
+| [10](AIPS/aip-10.md) | Move Weight Penalty | Standards Track | Draft |
 | [9](AIPS/aip-9.md) | Flat Buyer Reward Weight | Standards Track | Draft |
 
 ## Validation
