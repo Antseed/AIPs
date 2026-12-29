@@ -98,8 +98,19 @@ weight, as in AIP-2.
   accounting's pool weight policy if one is set. The policy MUST read it the
   way the accounting does, so that with AIP-8 enabled `w` is the counted
   power.
+- If the pool weight policy cannot be read from the policy's own address, the
+  pool's raw power is used in its place, so the settlement keeps its seller
+  points.
+- Modifiers registered before the policy act first, on both sides. A
+  verification bonus or penalty, or a wash-trading proof, therefore still
+  raises, lowers or removes the buyer points of that seller's buyers. The flat
+  weight removes the effect of stake on a buyer's reward, not the effect of
+  what is known about the seller.
 - While the policy is off (`pointsPerAnts` is 0) or is not the last modifier,
-  it passes points through unchanged and the reference has no effect.
+  it passes points through unchanged and the reference has no effect. Setting
+  `pointsPerAnts` to 0 therefore also turns the flat buyer weight off, from
+  the next settlement and inside an epoch. The flat weight is not meant to run
+  without the usage limit.
 
 ### Settings
 
@@ -108,12 +119,14 @@ weight, as in AIP-2.
 | `pointsPerAnts` | As in AIP-7. At most 64 bits. |
 | `buyerBpsAboveCap` | As in AIP-7. |
 | `commitmentEpochs` | The window of AIP-7's committed stake, 10 when deployed. At most 16 bits. |
-| `buyerReferenceWeight` | The pool weight above which buyers are booked alike, in the units of pool power (ANTS wei × epochs of lock left). A whole number of ANTS × epochs. 0 books buyers with each pool's own weight, and it starts at 0. |
+| `buyerReferenceWeight` | The pool weight above which buyers are booked alike. It is given in the units of pool power, ANTS wei × epochs of lock left, and MUST be a multiple of 10^18 (a whole number of ANTS × epochs) no greater than (2^48 − 1) × 10^18; other values are rejected. 0 books buyers with each pool's own weight, and it starts at 0. |
 
 The first three apply to the next settlement, as in AIP-7.
 `buyerReferenceWeight` applies from the next epoch, so an epoch's buyers are
 weighted by one reference. A second change in the same epoch replaces the
-first. Every change emits an event with the epoch it applies from. The
+first. Every change emits an event with the epoch it applies from, and
+`buyerReferenceWeight(epoch)` returns the reference for a given epoch, the
+next one included, so a scheduled change can be read before it applies. The
 contract uses two-step ownership.
 
 Usage settled before the accounting's first rewarded epoch is all booked under
@@ -141,7 +154,14 @@ This AIP separates acceptance from activation.
   expected effect on the buyers of existing pools, before the change is made.
 - `buyerReferenceWeight` SHOULD be low enough that the pools buyers use are at
   or above it, and high enough that rounding stays small against the
-  settlements of the pool with the most weight.
+  settlements of the pool with the most weight. The announcement MUST give
+  the ratio of the largest pool's weight to the reference, next to the sizes
+  of recent settlements at that pool (the smallest tenth and the median), so
+  the buyer credit lost to rounding can be judged.
+- AIP-7 advises keeping `buyerBpsAboveCap` low enough that washing past a cap
+  does not pay. With a reference set, that test applies at every pool above
+  it, at the flat buyer reward per dollar. It MUST be worked out again and
+  published with the announcement.
 - Anything that presents buyer points as usage SHOULD be changed before a
   reference is set. See [Backwards Compatibility](#backwards-compatibility).
 - Setting `buyerReferenceWeight` to 0 restores AIP-7 behaviour from the next
