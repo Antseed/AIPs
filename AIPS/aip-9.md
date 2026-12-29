@@ -4,7 +4,8 @@ title: Flat Buyer Reward Weight
 description: A second version of the stake-backed usage policy that books a buyer with the same reward weight at every seller pool at or above a set weight.
 author: Shahaf Antwarg (@kotevcode)
 discussions-to: https://github.com/Antseed/antseed/pull/2279
-status: Draft
+status: Last Call
+last-call-deadline: 2027-01-12
 type: Standards Track
 category: Contracts
 created: 2026-12-29
