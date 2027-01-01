@@ -1,11 +1,10 @@
 ---
 aip: 10
 title: Move Weight Penalty
-description: Sets the seller pools' existing move penalty so that a position moved to another pool keeps its principal and loses a tenth of its reward weight.
+description: Sets the seller pools' existing move penalty so that a position moved to another pool keeps its principal and loses 5% of its reward weight.
 author: Shahaf Antwarg (@kotevcode)
 discussions-to: https://github.com/Antseed/AIPs/pull/24
-status: Last Call
-last-call-deadline: 2027-01-12
+status: Review
 type: Standards Track
 category: Economics
 created: 2026-12-29
@@ -19,9 +18,9 @@ another, and allows a configured move penalty that reduces the moved
 position's future reward weight. The seller pools contract has that setting,
 `moveWeightPenaltyBps`, and it is 0: a move costs nothing.
 
-This AIP proposes setting it to 1,000 basis points. A position moved after the
+This AIP proposes setting it to 500 basis points. A position moved after the
 change keeps its full principal and its lock, and its reward weight is reduced
-by 10% for the rest of its life.
+by 5% for the rest of its life.
 
 No contract changes and nothing is deployed. The change is one call by the
 seller pools' owner. See [Activation](#activation).
@@ -44,7 +43,7 @@ That has two effects.
   whatever the seller did.
 
 A cost on moving keeps the choice free and makes it deliberate. A staker who
-believes another seller is better still moves, and gives up a tenth of the
+believes another seller is better still moves, and gives up 5% of the
 position's weight to do it. A staker who would move every epoch for a small
 difference no longer gains by it.
 
@@ -56,7 +55,7 @@ interpreted as described in RFC 2119.
 
 ### The setting
 
-`AntseedSellerPools.moveWeightPenaltyBps` is set to **1,000** by the owner,
+`AntseedSellerPools.moveWeightPenaltyBps` is set to **500** by the owner,
 through `setMoveWeightPenalty`. The contract bounds it at 10,000 and emits
 `MoveWeightPenaltySet`.
 
@@ -80,7 +79,7 @@ new weight = weight × (10,000 − moveWeightPenaltyBps) / 10,000
   proportion) and a merge (as a sum). A second move reduces it again.
 - **Everything measured in weight follows.** The position's share of its
   pool's staker rewards, its contribution to the pool's power, and its
-  contribution to the pool's committed stake under AIP-7 are all 10% lower
+  contribution to the pool's committed stake under AIP-7 are all 5% lower
   than before the move.
 - **A max-locked position** cannot move until max lock is disabled, as today.
 
@@ -114,14 +113,22 @@ and would need a destination for them. A penalty on weight takes nothing: the
 staker holds the same ANTS on the same lock and earns somewhat less on them.
 It is also the mechanism AIP-2 already allows and the contract already has.
 
-### Why 10%
+### Why 5%
 
 The penalty has to be larger than what a staker gains by moving for a small
 difference in rate, and small enough that moving to a clearly better seller
-still pays. A position gives up 10% of its rewards for its remaining lock, so
+still pays. A position gives up 5% of its rewards for its remaining lock, so
 a move pays when the new pool is expected to earn the position more than
-about 11% above the old one over that time. A short-lived difference between
+about 5.3% above the old one over that time. A short-lived difference between
 pools does not clear that; a lasting one does.
+
+The first version of this AIP proposed 10%. Feedback during Last Call argued
+that a lower value filters the same small differences at half the cost to a
+staker who moves once and then stays, and that the first value should be the
+cautious one: the setting can be raised later, and weight already reduced by a
+move is not restored by lowering it. 5% is a starting value. It may be raised
+during 2027 if stake keeps following short-term differences in rate, and any
+change follows the notice rule in [Activation](#activation).
 
 For a max-locked position the cost is larger, and a staker should price it
 that way. The position has to disable max lock to move, and max lock enabled
@@ -129,10 +136,10 @@ again afterwards is computed on the reduced weight. The reduction therefore
 lasts for as long as the position stays max-locked, which has no end date,
 and not for a remaining lock of known length. The only way back to full
 weight is to disable max lock, wait out the full 104-epoch countdown, withdraw
-and stake anew. Repeated moves compound: two moves leave 81% of the original
-weight and three leave 72.9%.
+and stake anew. Repeated moves compound: two moves leave 90.25% of the
+original weight and three leave about 85.7%.
 
-A lower value leaves the epoch-to-epoch chase profitable. A much higher one
+A much lower value leaves the epoch-to-epoch chase profitable. A much higher one
 would hold stakers in a pool whose seller has stopped serving them well, which
 is the opposite of what stake is for.
 
@@ -162,7 +169,7 @@ the whole cost at the moment of the move, and it ends with the lock.
 ## Backwards Compatibility
 
 No contract changes. Existing positions are not altered. From the change on, a
-moved position has 10% less weight than the position it replaces.
+moved position has 5% less weight than the position it replaces.
 
 Interfaces that offer a move SHOULD show the penalty and the resulting weight
 before the staker confirms, and SHOULD read the value from the contract.
@@ -188,7 +195,7 @@ enforced, and a fuzz test covers moves under any penalty.
   early-exit slash, which is taken from principal, where the penalty is taken
   from future rewards only. Waiting for the lock to end costs nothing and is
   always allowed.
-- **Committed stake.** A moved position counts 10% less toward its new pool's
+- **Committed stake.** A moved position counts 5% less toward its new pool's
   usage limit under AIP-7. A seller that attracts moved stake gains less
   capacity from it than from new stake.
 - **Repeated moves.** Each move reduces the weight again, so the cost of
