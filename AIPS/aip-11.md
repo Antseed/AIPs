@@ -23,16 +23,16 @@ extend AntSeed beyond per-request `SpendingAuth` channels without modifying
    Settlement records gross per-request spend into `AntseedUsageAccounting`
    via its existing multi-recorder surface (`setUsageRecorder` / `accruePoints`).
 2. **`AntseedComputePass`**: Non-refundable 7-day and 30-day flat-rate passes
-   with a published compute envelope, a 50% buyer holdback paired with a
-   reserved on-chain seller USDC bond (`SELLER_BOND_BPS = 5000`), O(1) slash
-   checkpoints backed by `AntseedVerificationResults`, and `0x`
-   recognized-usage points.
+   with a canonical ABI-encoded compute envelope, a 50% buyer holdback paired
+   with a reserved on-chain seller USDC bond (`SELLER_BOND_BPS = 5000`),
+   immutable timestamp-indexed adverse verdict history backed by
+   `AntseedVerificationResults`, and `0x` recognized-usage points.
 
 Both contracts collect the protocol's 5% Base USDC fee (`PLATFORM_FEE_BPS =
 500`) directly to `registry.protocolReserve()`, support atomic recipient-bound
-EIP-3009 `receiveWithAuthorization` funding, keep USDC custody and refunds off
-the `buyer` hot wallet, and integrate with `AntseedStats` (`writers`) for
-cumulative token and request telemetry.
+EIP-3009 `receiveWithAuthorization` funding committed to the full purchase
+terms, keep USDC custody and refunds off the `buyer` hot wallet, and integrate
+with `AntseedStats` (`writers`) for cumulative token and request telemetry.
 
 ## Motivation
 
@@ -81,21 +81,26 @@ or `AntseedStats`.
   send, or receive USDC. A separate `funder` address (for example, a cold
   wallet or authorized operator) supplies USDC at purchase time and is stored
   immutably as the sole refund beneficiary on `AntseedComputePass`.
-- **USDC custody and atomic gasless funding**: `AntseedDeposits.chargeAndCreditPayouts`
-  is restricted to `onlyChannels()`. Rather than modifying `AntseedDeposits`,
-  both contracts custody USDC directly via either:
-  - ERC-20 `transferFrom(funder, address(this), amount)` where
-    `msg.sender == funder`, or
-  - EIP-3009 `IERC3009.receiveWithAuthorization(funder, address(this), amount, validAfter, validBefore, nonce, v, r, s)`
+- **Shared USDC custody and atomic gasless funding rules**:
+  `AntseedDeposits.chargeAndCreditPayouts` is restricted to `onlyChannels()`.
+  Rather than modifying `AntseedDeposits`, both contracts custody USDC
+  directly via either:
+  - **Direct funding**: ERC-20 `transferFrom(funder, address(this), amount)`
+    where `funder = msg.sender`, or
+  - **Gasless funding**: EIP-3009
+    `IERC3009.receiveWithAuthorization(funder, address(this), amount, validAfter, validBefore, nonce, v, r, s)`
     invoked inside the same atomic purchase transaction (`to == address(this)`).
   Contracts MUST NOT use `transferWithAuthorization`. Using
   `receiveWithAuthorization` guarantees only the receiving contract can redeem
-  the signature, and binding `nonce` to the purchase digest prevents front-running
-  or separate consumption that strands USDC without creating a bundle or pass:
-  - `AntseedPrepaidBundles`: `nonce = keccak256(abi.encode(bundleId, funder, grossAmount))`
-  - `AntseedComputePass`: `nonce = keccak256(abi.encode(passId, funder, priceUsdc))`
-  If any validation fails, the entire transaction reverts and USDC remains with
-  `funder`.
+  the authorization. To commit the funder's consent to the **full purchase
+  terms** (including rate card or envelope and term length), `nonce` MUST equal
+  the contract's EIP-712 purchase digest:
+  - `AntseedPrepaidBundles`:
+    `nonce = _hashTypedDataV4(keccak256(abi.encode(BUNDLE_OPEN_TYPEHASH, bundleId, funder, buyer, seller, grossAmount, rateCardHash, rateExpiry, deadline)))`
+  - `AntseedComputePass`:
+    `nonce = _hashTypedDataV4(keccak256(abi.encode(PASS_PURCHASE_TYPEHASH, passId, skuId, funder, buyer, seller, priceUsdc, envelopeHash, termSeconds, deadline)))`
+  Any mismatch reverts with `InvalidAuthNonce`. If any check fails, the
+  entire transaction reverts and USDC remains with `funder`.
 - **Protocol fee**: Both contracts enforce `PLATFORM_FEE_BPS = 500` (5%) and
   transfer fees directly to `registry.protocolReserve()`.
 - **`AntseedUsageAccounting` (multi-protocol hook)**:
@@ -126,6 +131,24 @@ sign-only `buyer` identity against a single `seller` under an agreed 30-day
 discounted per-token rate card. The deposit remains spendable until depleted;
 only the rate-card commitment expires after `rateTermSeconds` (default
 `30 days`).
+
+#### Canonical `RateCardEntry` Encoding
+
+To eliminate JSON canonicalization and floating-point ambiguity, a bundle's
+rate card commits to an ABI-encoded array of integer micro-USD rates:
+
+```solidity
+struct RateCardEntry {
+    string service;                  // lowercase canonical service slug
+    uint64 inputMicroUsdPer1M;       // uncached input price per 1M tokens
+    uint64 cachedInputMicroUsdPer1M; // cached input price per 1M tokens
+    uint64 outputMicroUsdPer1M;      // output price per 1M tokens
+}
+```
+
+Implementations MUST sort entries in strictly ascending bytewise UTF-8
+lexicographical order by `service` with no duplicate `service` values.
+`rateCardHash = keccak256(abi.encode(entries))`.
 
 #### EIP-712 Domain and Types
 
@@ -160,7 +183,7 @@ interface IAntseedPrepaidBundles {
         uint128 feePaid;        // 5% protocol fee paid at open
         uint128 netRemaining;   // initialized to grossDeposit - feePaid, decremented on settle
         uint128 settled;        // cumulative gross spend settled (<= grossDeposit)
-        bytes32 rateCardHash;   // keccak256 of canonical discounted rate-card JSON
+        bytes32 rateCardHash;   // keccak256(abi.encode(RateCardEntry[]))
         bytes32 metadataHash;
         uint64 rateExpiry;
         uint64 openedAt;
@@ -217,13 +240,22 @@ interface IAntseedPrepaidBundles {
 
 #### Settlement Math and Invariants
 
-- On `openBundle`: `funder = msg.sender`; USDC pulls via `transferFrom(funder, address(this), grossAmount)`. On `openBundleWithAuthorization`: `funder` is passed explicitly, `nonce` MUST equal `keccak256(abi.encode(bundleId, funder, grossAmount))`, and USDC pulls atomically via `receiveWithAuthorization(funder, address(this), grossAmount, validAfter, validBefore, nonce, v, r, s)`. Both `buyerSig` and `sellerSig` MUST validate against `BUNDLE_OPEN_TYPEHASH`.
+- Both bundle entrypoints follow the shared USDC custody and atomic gasless
+  funding rules above: `openBundle` uses `msg.sender` as `funder`, and
+  `openBundleWithAuthorization` uses the explicit `funder` with the
+  bundle-specific full-terms EIP-712 digest `nonce` and
+  `receiveWithAuthorization` check. Both `buyerSig` and `sellerSig` MUST
+  validate against `BUNDLE_OPEN_TYPEHASH`.
 - Immediately on open:
-  - `feePaid = (grossAmount * PLATFORM_FEE_BPS) / 10_000`, transferred to `registry.protocolReserve()`.
+  - `feePaid = (grossAmount * PLATFORM_FEE_BPS) / 10_000`, transferred to
+    `registry.protocolReserve()`.
   - `netRemaining = grossAmount - feePaid`.
   - `settled = 0`, `status = BundleStatus.Active`.
 - On `settle(bundleId, cumulativeAmount, metadata, buyerSig)`:
-  - MUST verify `status == BundleStatus.Active`, `cumulativeAmount > settled`, `cumulativeAmount <= grossDeposit`, and `buyerSig` recovers to `bundle.buyer` over `BUNDLE_SPEND_AUTH_TYPEHASH` with `metadataHash = keccak256(metadata)`.
+  - MUST verify `status == BundleStatus.Active`, `cumulativeAmount > settled`,
+    `cumulativeAmount <= grossDeposit`, and `buyerSig` recovers to
+    `bundle.buyer` over `BUNDLE_SPEND_AUTH_TYPEHASH` with
+    `metadataHash = keccak256(metadata)`.
   - Compute payouts strictly from `netRemaining` (no separate payout counter):
     ```text
     grossDelta   = cumulativeAmount - settled
@@ -232,11 +264,17 @@ interface IAntseedPrepaidBundles {
     netTarget    = (uint256(cumulativeAmount) * netTotal) / grossDeposit
     netDelta     = netTarget - netPaidSoFar
     ```
-  - Update state before external calls: `netRemaining -= netDelta`, `settled = cumulativeAmount`, `metadataHash = keccak256(metadata)`, and if `settled == grossDeposit` set `status = BundleStatus.Depleted`.
+  - Update state before external calls: `netRemaining -= netDelta`,
+    `settled = cumulativeAmount`, `metadataHash = keccak256(metadata)`, and if
+    `settled == grossDeposit` set `status = BundleStatus.Depleted`.
   - Transfer `netDelta` USDC to `seller`.
-  - Call `usageAccounting.accruePoints(bundleId, buyer, seller, grossDelta)` with `grossDelta` (1 point = 1 micro-USDC of gross settled usage).
-  - If `stats != address(0)`, MAY call `stats.recordMetadata(agentId, buyer, bundleId, metadata)`.
-- `openBundle` and `openBundleWithAuthorization` are non-refundable; unused balance stays spendable by `buyer` with `seller` indefinitely (after `rateExpiry`, the seller MAY apply its standard published PAYG rate card).
+  - Call `usageAccounting.accruePoints(bundleId, buyer, seller, grossDelta)`
+    with `grossDelta` (1 point = 1 micro-USDC of gross settled usage).
+  - If `stats != address(0)`, MAY call
+    `stats.recordMetadata(agentId, buyer, bundleId, metadata)`.
+- `openBundle` and `openBundleWithAuthorization` are non-refundable; unused
+  balance stays spendable by `buyer` with `seller` indefinitely (after
+  `rateExpiry`, the seller MAY apply its standard published PAYG rate card).
 
 #### Events
 
@@ -270,32 +308,40 @@ under a signed compute envelope. Every active pass is backed by:
 
 1. a 50% buyer holdback escrowed inside `AntseedComputePass`, and
 2. an equal 50% reserved on-chain seller USDC bond (`SELLER_BOND_BPS = 5_000`)
-   locked inside `AntseedComputePass` until `endsAt + DISPUTE_WINDOW`.
+   locked inside `AntseedComputePass` until `disputeDeadline`.
 
-Combined, `holdbackAmount + sellerBond == 100%` of the buyer's net USDC
+Combined, `holdbackAmount + sellerBondAmount == 100%` of the buyer's net USDC
 (`priceUsdc - feePaid`), fully refundable to `pass.funder` on an eligible
 adverse on-chain verdict.
 
-#### Canonical `EnvelopeSpec` Schema
+#### Canonical `EnvelopeSpec` Encoding
 
-Each pass SKU commits to `envelopeHash = keccak256(canonicalJson)` where the
-UTF-8 JSON object uses sorted keys and no whitespace:
+To eliminate JSON canonicalization and floating-point ambiguity, each pass SKU
+commits to an ABI-encoded Solidity struct using integer basis points (out of
+`10_000`):
 
-```json
-{
-  "dailyWeightedUnits": 8000000,
-  "maxConcurrentStreams": 5,
-  "models": ["deepseek-v4.1-flash-1214"],
-  "minTps": 40,
-  "p95TtftMs": 5000,
-  "slowLaneUnitsPerHour": 200000,
-  "unitWeights": {
-    "cachedInput": 0.005,
-    "input": 0.25,
-    "output": 1.0
-  }
+```solidity
+struct EnvelopeSpec {
+    string[] models;             // lowercase canonical slugs, strictly sorted & deduplicated
+    uint32 maxConcurrentStreams;
+    uint64 dailyWeightedUnits;
+    uint64 slowLaneUnitsPerHour;
+    uint32 p95TtftMs;
+    uint32 minTps;
+    uint32 inputWeightBps;       // e.g. 2500 = 0.25x
+    uint32 cachedInputWeightBps; // e.g. 50   = 0.005x
+    uint32 outputWeightBps;      // e.g. 10000 = 1.0x
 }
 ```
+
+Implementations MUST validate that `models` is non-empty, lowercase UTF-8,
+strictly ascending bytewise lexicographically with no duplicates, and that
+`envelopeHash = keccak256(abi.encode(spec))`. For example, a DeepSeek V4.1
+Flash pass uses `models = ["deepseek-v4.1-flash-1214"]`,
+`maxConcurrentStreams = 5`, `dailyWeightedUnits = 8_000_000`,
+`slowLaneUnitsPerHour = 200_000`, `p95TtftMs = 5_000`, `minTps = 40`,
+`inputWeightBps = 2_500`, `cachedInputWeightBps = 50`, and
+`outputWeightBps = 10_000`.
 
 `passServiceHash = keccak256(abi.encode("antseed.pass.v1", skuId, envelopeHash))`.
 
@@ -318,40 +364,58 @@ bytes32 constant PASS_USAGE_AUTH_TYPEHASH = keccak256(
 
 `passId = keccak256(abi.encode(PASS_DOMAIN, funder, buyer, seller, salt))`.
 
-#### On-Chain Verdict Source (`IAntseedVerificationResults`)
+#### On-Chain Verdict Source (`IAntseedVerificationResults` + `AntseedPassCanaryAudit`)
 
 [AIP-3](./aip-3.md) defines pluggable buyer-local verifier SDKs; it does not
-publish shared on-chain verdicts. Instead, this AIP integrates directly with
-the deployed **`AntseedVerificationResults`** contract
-(`packages/contracts/interfaces/IAntseedVerificationResults.sol`) as the
-single authoritative on-chain verdict source:
+publish shared on-chain verdicts. This AIP integrates with the deployed
+**`AntseedVerificationResults`** contract
+(`packages/contracts/interfaces/IAntseedVerificationResults.sol`) via a new
+on-chain audit contract, **`AntseedPassCanaryAudit`**, approved by
+`verificationResults.setAudit(address(passCanaryAudit), true)`.
 
-- A new on-chain audit contract, **`AntseedPassCanaryAudit`**, is deployed and
-  approved via `verificationResults.setAudit(address(passCanaryAudit), true)`.
-  `AntseedComputePass` stores `address public passCanaryAudit` (owner-configurable
-  via `Ownable2Step` with timelock).
-- Authorized canary nodes running `AntseedPassCanaryAudit` hold regular,
-  indistinguishable `ComputePass` credentials and send randomized live prompts
-  through the pass lane.
-- When a seller's rolling 24-hour canary failure rate (availability, p95 TTFT,
-  min TPS, or model fingerprint) exceeds `CANARY_SLASH_THRESHOLD_BPS` (default
-  `1_000`, i.e., 10%), `AntseedPassCanaryAudit` submits:
-  ```solidity
-  verificationResults.record(agentId, passServiceHash, envelopeHash, Verdict.DIFF, validUntilEpoch);
+```solidity
+interface IAntseedPassCanaryAudit {
+    /// @notice Returns true iff an adverse Verdict.DIFF for (agentId, passServiceHash)
+    ///         was recorded at any timestamp t satisfying fromTs <= t <= toTs.
+    function hasDiffInRange(
+        uint256 agentId,
+        bytes32 passServiceHash,
+        uint64 fromTs,
+        uint64 toTs
+    ) external view returns (bool);
+
+    function diffCount(uint256 agentId, bytes32 passServiceHash) external view returns (uint256);
+    function diffTimestampAt(uint256 agentId, bytes32 passServiceHash, uint256 index) external view returns (uint64);
+}
+```
+
+- **Immutable timestamped verdict history**: Whenever
+  `AntseedPassCanaryAudit` detects that a seller's rolling 24-hour canary
+  failure rate (availability, p95 TTFT, min TPS, or model fingerprint) exceeds
+  `CANARY_SLASH_THRESHOLD_BPS` (default `1_000`, i.e., 10%), it MUST atomically:
+  1. call `verificationResults.record(agentId, passServiceHash, envelopeHash, Verdict.DIFF, validUntilEpoch)`, and
+  2. append `uint64(block.timestamp)` to an append-only, monotonically sorted
+     array `_diffTimestamps[agentId][passServiceHash]`.
+- Because `_diffTimestamps` is append-only, later adverse verdicts or expired
+  `validUntilEpoch` windows NEVER erase earlier verdict records.
+- `hasDiffInRange(agentId, passServiceHash, fromTs, toTs)` performs an
+  O(log N) binary search for the smallest timestamp `t >= fromTs` and returns
+  `true` iff such a `t` exists with `t <= toTs`.
+- **Canonical slash predicate (`isPassSlashed`)**: Defined once here and
+  referenced by both seller payout and funder refund logic:
+  ```text
+  isPassSlashed(p) := passCanaryAudit.hasDiffInRange(
+      p.agentId,
+      keccak256(abi.encode("antseed.pass.v1", p.skuId, p.envelopeHash)),
+      p.startsAt,
+      p.disputeDeadline
+  )
   ```
-- **Exact verdict eligibility & freshness rules**: `AntseedComputePass` reads
-  `ServiceStatus memory st = verificationResults.serviceStatus(p.agentId, passServiceHash)`.
-  An adverse verdict is eligible against pass `p` iff:
-  1. `st.verdict == Verdict.DIFF`,
-  2. `st.audit == passCanaryAudit`, and
-  3. `st.recordedEpoch >= p.startEpoch && st.recordedEpoch <= p.endEpoch`
-     (where `startEpoch` is the epoch at purchase and `endEpoch` is the epoch
-     containing `endsAt + DISPUTE_WINDOW`).
-- **Persistent O(1) slash checkpoint**: Anyone MAY call
-  `recordSlashCheckpoint(agentId, skuId, envelopeHash)` while the `Verdict.DIFF`
-  is live. It stores `slashCheckpointEpoch[agentId][passServiceHash] = st.recordedEpoch`
-  (retaining the latest eligible adverse epoch), preventing a seller from
-  waiting out `validUntilEpoch` expiration or an owner clear.
+  Both boundaries are inclusive exact `uint64` timestamps (`startsAt` is
+  `block.timestamp` at purchase; `disputeDeadline` is `endsAt + DISPUTE_WINDOW`
+  stored immutably at purchase). Verdicts recorded before `p.startsAt` or
+  after `p.disputeDeadline` MUST NOT slash pass `p`, even within the same
+  7-day epoch.
 
 #### Core Interface
 
@@ -365,14 +429,13 @@ interface IAntseedComputePass {
         address seller;
         uint256 agentId;            // seller ERC-8004 agentId at purchase
         bytes32 skuId;
-        bytes32 envelopeHash;
+        bytes32 envelopeHash;       // keccak256(abi.encode(EnvelopeSpec))
         uint128 priceUsdc;
-        uint128 holdbackAmount;     // 50% of netAmount escrowed until endsAt + DISPUTE_WINDOW
+        uint128 holdbackAmount;     // 50% of netAmount escrowed until disputeDeadline
         uint128 sellerBondAmount;   // 50% of netAmount reserved from bondBalance[seller]
-        uint64 startsAt;
-        uint64 endsAt;
-        uint64 startEpoch;          // emissionsGate.currentEpoch() at purchase
-        uint64 endEpoch;            // epoch covering endsAt + DISPUTE_WINDOW
+        uint64 startsAt;            // exact block.timestamp at purchase
+        uint64 endsAt;              // startsAt + termSeconds
+        uint64 disputeDeadline;     // immutable endsAt + DISPUTE_WINDOW
         uint256 latestSequence;
         bytes32 metadataHash;
         PassStatus status;
@@ -440,8 +503,7 @@ interface IAntseedComputePass {
         bytes calldata buyerSig
     ) external;
 
-    // O(1) slash checkpoint, seller claim, and funder refund
-    function recordSlashCheckpoint(uint256 agentId, bytes32 skuId, bytes32 envelopeHash) external;
+    // Seller payout and funder refund (both evaluate isPassSlashed)
     function claimHoldback(bytes32 passId) external;
     function claimSlashRefund(bytes32 passId) external;
 }
@@ -454,7 +516,7 @@ interface IAntseedComputePass {
   - `HOLDBACK_BPS = 5_000` (50% of `netAmount = priceUsdc - feePaid` escrowed;
     remaining 50% transferred immediately to `seller` to fund compute)
   - `SELLER_BOND_BPS = 5_000` (50% of `netAmount` locked in `reservedBond[seller]`
-    for the full life of the pass through `endsAt + DISPUTE_WINDOW`, so
+    for the full life of the pass through `disputeDeadline`, so
     `holdbackAmount + sellerBondAmount == netAmount`)
   - `DISPUTE_WINDOW = 86_400` seconds (24 hours after `endsAt`)
   - `CANARY_SLASH_THRESHOLD_BPS = 1_000` (>10% rolling 24-hour canary failure rate)
@@ -462,44 +524,43 @@ interface IAntseedComputePass {
     `AntseedSellerPools.poolWeightAtEpoch(agentId, currentEpoch)`; **not**
     treated as reserved slashable collateral, because stakers can move or
     withdraw pool positions under [AIP-2](./aip-2.md)).
-- **Purchase checks**: `purchasePass` and `purchasePassWithAuthorization` MUST
-  verify:
-  1. `sellerPools.poolWeightAtEpoch(agentId, startEpoch) >= minPoolPowerForPasses`
-     (otherwise revert `InsufficientPoolPower`),
+- **Purchase checks**: Both pass entrypoints follow the shared USDC custody
+  and atomic gasless funding rules above (`purchasePass` uses `msg.sender` as
+  `funder`; `purchasePassWithAuthorization` uses the explicit `funder` with the
+  pass-specific full-terms EIP-712 digest `nonce` and
+  `receiveWithAuthorization` check), validate `buyerSig` and `sellerSig`
+  against `PASS_PURCHASE_TYPEHASH`, and additionally verify:
+  1. `sellerPools.poolWeightAtEpoch(agentId, currentEpoch) >= minPoolPowerForPasses`
+     (otherwise revert `InsufficientPoolPower`), and
   2. `bondBalance[seller] - reservedBond[seller] >= sellerBondAmount`
-     (otherwise revert `InsufficientSellerBond`), and
-  3. On `purchasePassWithAuthorization`, `nonce == keccak256(abi.encode(passId, funder, priceUsdc))`
-     and `receiveWithAuthorization` succeeds atomically.
-  Then increment `reservedBond[seller] += sellerBondAmount`, route `feePaid` to
+     (otherwise revert `InsufficientSellerBond`).
+  Then store `startsAt = uint64(block.timestamp)`, `endsAt = startsAt + termSeconds`,
+  `disputeDeadline = endsAt + DISPUTE_WINDOW`, increment
+  `reservedBond[seller] += sellerBondAmount`, route `feePaid` to
   `registry.protocolReserve()`, transfer `netAmount - holdbackAmount` to `seller`,
   and keep `holdbackAmount` in contract escrow.
 - **Bond lock invariant**: `withdrawBond(amount)` MUST revert with `BondLocked`
   whenever `bondBalance[seller] - amount < reservedBond[seller]`.
-- **Slash eligibility check (`_isPassSlashed`)**: Returns `true` if either:
-  1. `slashCheckpointEpoch[p.agentId][passServiceHash]` lies in
-     `[p.startEpoch, p.endEpoch]`, OR
-  2. `verificationResults.serviceStatus(p.agentId, passServiceHash)` satisfies
-     `verdict == Verdict.DIFF && audit == passCanaryAudit && recordedEpoch >= p.startEpoch && recordedEpoch <= p.endEpoch`.
 - **Strict slash precedence over seller payout**:
   - `claimHoldback(passId)` MUST revert with `PassNotActive` if
     `p.status != PassStatus.Active`, revert with `DisputeWindowOpen` if
-    `block.timestamp < p.endsAt + DISPUTE_WINDOW`, and MUST call
-    `_isPassSlashed(p)` and revert with `PassSlashEligible` if true. An
-    eligible adverse verdict ALWAYS takes precedence over seller payout
-    regardless of transaction ordering or whether `recordSlashCheckpoint` was
-    called yet. Otherwise, set `p.status = PassStatus.Settled`, release
+    `block.timestamp < p.disputeDeadline`, and revert with `PassSlashEligible`
+    if `isPassSlashed(p)` (as defined in On-Chain Verdict Source) returns `true`.
+    An eligible adverse verdict ALWAYS takes precedence over seller payout
+    regardless of transaction ordering or subsequent verdicts. Otherwise, set
+    `p.status = PassStatus.Settled`, release
     `reservedBond[p.seller] -= p.sellerBondAmount`, and transfer
     `p.holdbackAmount` to `p.seller`.
   - `claimSlashRefund(passId)` requires `p.status == PassStatus.Active` and
-    `_isPassSlashed(p) == true` (otherwise revert `PassNotSlashEligible`). Set
+    `isPassSlashed(p) == true` (otherwise revert `PassNotSlashEligible`). Set
     `p.status = PassStatus.Slashed`, decrement
     `reservedBond[p.seller] -= p.sellerBondAmount` and
     `bondBalance[p.seller] -= p.sellerBondAmount`, and transfer
     `p.holdbackAmount + p.sellerBondAmount` exclusively to **`p.funder`**.
-    Processing is O(1) per pass with no unbounded batch loop.
+    Processing is O(log N) per pass with no batch loops or overwritable slots.
 - **Single-buyer immunity**: Individual buyers cannot self-trigger
-  `claimSlashRefund`; only an approved `AntseedPassCanaryAudit` verdict can
-  open slash eligibility.
+  `claimSlashRefund`; only an `AntseedPassCanaryAudit` `Verdict.DIFF` timestamp
+  inside `[p.startsAt, p.disputeDeadline]` opens slash eligibility.
 
 #### Events
 
@@ -518,14 +579,11 @@ event PassPurchased(
     uint128 sellerBondAmount,
     uint128 feePaid,
     bytes32 envelopeHash,
-    uint64 endsAt
+    uint64 startsAt,
+    uint64 endsAt,
+    uint64 disputeDeadline
 );
 event PassUsageRecorded(bytes32 indexed passId, uint256 sequence, bytes metadata);
-event PassSlashCheckpointed(
-    uint256 indexed agentId,
-    bytes32 indexed passServiceHash,
-    uint64 recordedEpoch
-);
 event PassHoldbackClaimed(bytes32 indexed passId, address indexed seller, uint128 amount);
 event PassSlashRefundClaimed(bytes32 indexed passId, address indexed funder, uint128 amount);
 ```
@@ -547,11 +605,11 @@ Add optional fields on `ProviderAnnouncement`:
 Peers requesting `x-antseed-metadata-version < 22` MUST continue receiving the
 existing format without these fields.
 
-### Wire Protocol Messages (`0x5B`–`0x5F`)
+### Wire Protocol Messages (`0x5B`-`0x5F`)
 
-Payment opcodes `0x50`–`0x5A` are already assigned (`0x5A` is
+Payment opcodes `0x50`-`0x5A` are already assigned (`0x5A` is
 `CloseChannelResult`). This AIP assigns the remaining five slots in the payment
-range (`0x5B`–`0x5F`).
+range (`0x5B`-`0x5F`).
 
 **Common encoding and correlation rules**:
 - Payloads are UTF-8 JSON capped at 64 KiB, matching `04-payments.md`.
@@ -562,31 +620,74 @@ range (`0x5B`–`0x5F`).
   concurrent in-flight requests are correlated unambiguously; receivers MUST
   reject frames missing `requestId` or with mismatched `requestId` / capability
   negotiation.
-- A peer MUST NOT send opcodes `0x5B`–`0x5C` unless the remote peer advertised
-  `payments.prepaid-bundle.v1`, and MUST NOT send `0x5D`–`0x5F` unless the remote
+- A peer MUST NOT send opcodes `0x5B`-`0x5C` unless the remote peer advertised
+  `payments.prepaid-bundle.v1`, and MUST NOT send `0x5D`-`0x5F` unless the remote
   peer advertised `payments.compute-pass.v1`.
 - Standard rejection codes (`rejectCode` field on `BundleAck` / `PassAck`):
-  `invalid_auth`, `insufficient_balance`, `bundle_expired`, `pass_inactive`,
-  `pass_slashed`, `concurrency_limit`, `envelope_throttled`, `unsupported`.
+  `invalid_auth`, `insufficient_balance`, `pending_auth`, `bundle_expired`,
+  `pass_inactive`, `pass_slashed`, `concurrency_limit`, `envelope_throttled`,
+  `unsupported`.
+
+#### Two-Phase Bundle Metering (`0x5B` `BundleAuth` & `0x5C` `BundleAck`)
+
+Because actual output tokens are unknown at request admission, bundle traffic
+separates **admission reservation** from **post-response settlement** (mirroring
+`SpendingAuth` / `NeedAuth` semantics):
+
+1. **Admit (`phase: "admit"`)**: Buyer sends `BundleAuth` with
+   `estimatedMaxCost` alongside `HttpRequest`. Seller checks bundle active
+   status, unsigned-debt limit (`maxUnsignedDebt`), and
+   `grossDeposit - highestCumulative - sum(inFlightReservations) >= estimatedMaxCost`.
+   If valid, seller locks `estimatedMaxCost` for `requestId` and replies
+   `BundleAck(phase: "admit", status: "accepted", reservedAmount)`.
+2. **Bill (`phase: "bill"`)**: After `HttpResponse` / `HttpResponseEnd` (or
+   mid-stream cancellation), seller computes `actualCost` from actual delivered
+   `(inputTokens, cachedInputTokens, outputTokens)` using the bundle rate card
+   when `timestamp <= bundle.rateExpiry` (else published PAYG), releases the
+   `requestId` reservation, adds `actualCost` to the buyer's unsigned debt, and
+   sends `BundleAck(phase: "bill", requestId, actualCost, inputTokens, cachedInputTokens, outputTokens, requiredCumulative)`.
+   - On seller `5xx` with `0` output tokens delivered, seller MUST send
+     `actualCost: "0"` and release the reservation with no buyer signature required.
+   - On buyer mid-stream disconnect, seller bills only prompt tokens plus output
+     tokens transmitted before disconnect.
+3. **Finalize (`phase: "finalize"`)**: Buyer verifies `actualCost` against its
+   local token count and rate card, computes the next monotonic cumulative
+   amount (`lastSignedCumulative + actualCost`) serialized strictly in
+   finalization order across concurrent streams, signs `BundleSpendAuth`, and
+   sends `BundleAuth(phase: "finalize", requestId, bundleId, cumulativeAmount, metadata, metadataHash, buyerSig)`.
+   Seller verifies the signature and replies
+   `BundleAck(phase: "finalize", status: "accepted", cumulativeAmount, grossRemaining)`.
+   If unsigned debt exceeds `maxUnsignedDebt`, seller rejects new
+   `phase: "admit"` requests with `rejectCode: "pending_auth"` until the buyer
+   catches up with `phase: "finalize"`.
 
 #### `0x5B` `BundleAuth` (Buyer -> Seller)
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `requestId` | string | yes | Matches the `HttpRequest.requestId` being authorized |
+| `phase` | `"admit" \| "finalize"` | yes | Lifecycle stage |
+| `requestId` | string | yes | Matches the `HttpRequest.requestId` |
 | `bundleId` | bytes32 hex | yes | Active `AntseedPrepaidBundles` identifier |
-| `cumulativeAmount` | decimal string (`uint128`) | yes | Monotonic cumulative gross USDC micro-units |
-| `metadata` | hex string | yes | Encoded cumulative token/request metadata |
-| `metadataHash` | bytes32 hex | yes | `keccak256(metadata)` |
-| `buyerSig` | 65-byte hex | yes | EIP-712 `BundleSpendAuth` signature from `bundle.buyer` |
+| `estimatedMaxCost` | decimal string (`uint128`) | on `"admit"` | Upper-bound cost reserved for this request |
+| `cumulativeAmount` | decimal string (`uint128`) | on `"finalize"` | Monotonic cumulative gross USDC micro-units |
+| `metadata` | hex string | on `"finalize"` | Encoded cumulative token/request metadata |
+| `metadataHash` | bytes32 hex | on `"finalize"` | `keccak256(metadata)` |
+| `buyerSig` | 65-byte hex | on `"finalize"` | EIP-712 `BundleSpendAuth` signature from `bundle.buyer` |
 
 #### `0x5C` `BundleAck` (Seller -> Buyer)
 | Field | Type | Required | Description |
 |---|---|---|---|
+| `phase` | `"admit" \| "bill" \| "finalize"` | yes | Lifecycle stage |
 | `requestId` | string | yes | Correlates to the matching `BundleAuth` and `HttpRequest` |
 | `bundleId` | bytes32 hex | yes | Bundle identifier |
-| `status` | `"accepted" \| "rejected"` | yes | Acceptance verdict |
-| `cumulativeAmount` | decimal string (`uint128`) | when accepted | Highest accepted gross cumulative spend |
-| `grossRemaining` | decimal string (`uint128`) | when accepted | `grossDeposit - cumulativeAmount` |
+| `status` | `"accepted" \| "rejected"` | on `"admit"`, `"finalize"` | Acceptance verdict |
+| `reservedAmount` | decimal string (`uint128`) | on `"admit"` accepted | Amount locked for this request |
+| `actualCost` | decimal string (`uint128`) | on `"bill"` | Actual delivered gross cost (may be `"0"`) |
+| `inputTokens` | decimal string (`uint256`) | on `"bill"` | Uncached input tokens billed |
+| `cachedInputTokens` | decimal string (`uint256`) | on `"bill"` | Cached input tokens billed |
+| `outputTokens` | decimal string (`uint256`) | on `"bill"` | Output tokens delivered and billed |
+| `requiredCumulative` | decimal string (`uint128`) | on `"bill"` | Seller's expected cumulative after this request |
+| `cumulativeAmount` | decimal string (`uint128`) | on `"finalize"` accepted | Highest accepted gross cumulative spend |
+| `grossRemaining` | decimal string (`uint128`) | on `"finalize"` accepted | `grossDeposit - cumulativeAmount` |
 | `rejectCode` | string | when rejected | One of the standard rejection codes |
 
 #### `0x5D` `PassAuth` (Buyer -> Seller)
@@ -621,7 +722,33 @@ range (`0x5B`–`0x5F`).
 | `activeSlots` | integer | yes | Currently occupied concurrency slots |
 | `retryAfterMs` | integer | yes | Suggested backoff in ms (`0` if ready) |
 
-#### Concurrent Request Correlation Example (`req_01` and `req_02`)
+#### Concurrent Request Correlation Examples
+
+Concurrent bundle flow (`req_b1` finishes below its reservation while `req_b2` is still streaming):
+
+```json
+// Buyer -> Seller (0x5B BundleAuth, admit req_b1 with 500000 ceiling)
+{ "phase": "admit", "requestId": "req_b1", "bundleId": "0x2222...2222", "estimatedMaxCost": "500000" }
+
+// Buyer -> Seller (0x5B BundleAuth, admit req_b2 concurrently)
+{ "phase": "admit", "requestId": "req_b2", "bundleId": "0x2222...2222", "estimatedMaxCost": "300000" }
+
+// Seller -> Buyer (0x5C BundleAck, req_b1 finishes with 120000 actual cost)
+{
+  "phase": "bill", "requestId": "req_b1", "bundleId": "0x2222...2222",
+  "actualCost": "120000", "inputTokens": "10000", "cachedInputTokens": "8000",
+  "outputTokens": "250", "requiredCumulative": "120000"
+}
+
+// Buyer -> Seller (0x5B BundleAuth, finalize exactly 120000; req_b2 remains in flight)
+{
+  "phase": "finalize", "requestId": "req_b1", "bundleId": "0x2222...2222",
+  "cumulativeAmount": "120000", "metadata": "0x0000...",
+  "metadataHash": "0xeeee...eeee", "buyerSig": "0xffff...1b"
+}
+```
+
+Concurrent pass flow (`req_01` and `req_02` in flight simultaneously):
 
 ```json
 // Buyer -> Seller (0x5D PassAuth, stream 1)
@@ -635,7 +762,7 @@ range (`0x5B`–`0x5F`).
   "buyerSig": "0xbbbb...1b"
 }
 
-// Buyer -> Seller (0x5D PassAuth, stream 2 — in flight before req_01 acks)
+// Buyer -> Seller (0x5D PassAuth, stream 2, in flight before req_01 acks)
 {
   "requestId": "req_02",
   "passId": "0x1111...1111",
@@ -646,23 +773,11 @@ range (`0x5B`–`0x5F`).
   "buyerSig": "0xdddd...1c"
 }
 
-// Seller -> Buyer (0x5E PassAck — out-of-order response correlated by requestId)
-{
-  "requestId": "req_02",
-  "passId": "0x1111...1111",
-  "sequence": "43",
-  "status": "accepted",
-  "slot": 2
-}
+// Seller -> Buyer (0x5E PassAck, out-of-order response correlated by requestId)
+{ "requestId": "req_02", "passId": "0x1111...1111", "sequence": "43", "status": "accepted", "slot": 2 }
 
-// Seller -> Buyer (0x5E PassAck — correlated to req_01)
-{
-  "requestId": "req_01",
-  "passId": "0x1111...1111",
-  "sequence": "42",
-  "status": "rejected",
-  "rejectCode": "concurrency_limit"
-}
+// Seller -> Buyer (0x5E PassAck, correlated to req_01)
+{ "requestId": "req_01", "passId": "0x1111...1111", "sequence": "42", "status": "rejected", "rejectCode": "concurrency_limit" }
 ```
 
 **Router behavior**: A buyer's local router detects an active
@@ -680,13 +795,23 @@ bundle lane, falling back to PAYG sellers only on 5xx, timeout, or explicit
 - **Separate `funder` and `buyer` identities**: Matches AntSeed's sign-only
   buyer hot-wallet security model so cold/operator wallets keep full custody
   of USDC funding and slash refunds.
+- **Full-terms EIP-3009 nonce**: Binding `nonce` to the EIP-712 purchase digest
+  guarantees a gasless funder authorization cannot be redirected to altered
+  rate cards, envelopes, or term lengths even if `buyer` and `seller` collude.
+- **Append-only timestamped verdict history over epoch checkpoints**: Exact
+  `uint64` timestamps avoid 7-day epoch boundary false positives/negatives, and
+  an append-only array prevents later adverse verdicts from overwriting older
+  passes' refund eligibility.
+- **Canonical ABI structs over sorted JSON**: Integer basis-point structs hashed
+  with `abi.encode` guarantee identical digests across Solidity, TypeScript,
+  Python, and Go implementations without float or whitespace edge cases.
+- **Two-phase bundle metering**: Separating `admit` reservation from post-stream
+  `bill` / `finalize` ensures buyers pay only for delivered output tokens while
+  protecting sellers against unbounded concurrent unsigned debt.
 - **Reserved seller USDC bond alongside purchase-time pool power**: Because
   `AntseedSellerPools` positions can be moved or withdrawn under AIP-2, only an
-  explicit USDC bond locked through `endsAt + DISPUTE_WINDOW` guarantees
-  100% net-purchase refund solvency on slash.
-- **O(1) verdict check inside `claimHoldback` + persistent checkpoint**:
-  Guarantees an adverse `AntseedVerificationResults` verdict beats seller
-  payout regardless of transaction ordering and avoids unbounded batch loops.
+  explicit USDC bond locked through `disputeDeadline` guarantees 100%
+  net-purchase refund solvency on slash.
 - **`0x` ANTS emissions on `ComputePass`**: Creates a clear split between
   PAYG (earns ANTS rewards) and flat-rate passes (trades ANTS emissions for
   predictable cash pricing), eliminating zero-traffic wash-trading.
@@ -717,43 +842,51 @@ the new capabilities and continue routing solely over `SpendingAuth` channels.
 3. **Gasless EIP-3009 `receiveWithAuthorization` with separate `funder` and `buyer`**:
    - *Input*: Hot wallet `buyer` holds `0` USDC; cold wallet `funder` signs
      `receiveWithAuthorization` with `to = address(bundles)` and
-     `nonce = keccak256(abi.encode(bundleId, funder, grossAmount))`. A third
-     party submits `openBundleWithAuthorization`. Test (a) valid submission and
-     (b) expired `deadline` after signing.
-   - *Expected*: (a) Succeeds atomically; `bundle.funder == funder`,
-     `bundle.buyer == buyer`, fee routed to `protocolReserve`. (b) Reverts with
-     `DeadlineExpired`; `funder` USDC balance is unchanged and no USDC is
-     stranded in the contract. Also test calling with a mismatched `nonce`
-     (reverts `InvalidAuthNonce`).
-4. **Slash precedence over `claimHoldback` without prior checkpoint**:
-   - *Input*: Pass purchased at `startEpoch = 38`, `endsAt = T`,
-     `DISPUTE_WINDOW = 86_400`, `endEpoch = epoch(T + 86_400)`.
-     `AntseedPassCanaryAudit` records `Verdict.DIFF` on
-     `(agentId, passServiceHash)` at epoch `38` (`validUntilEpoch = 40`). No
-     one calls `recordSlashCheckpoint`. At `block.timestamp = T + 86_401`, seller
-     calls `claimHoldback(passId)`.
-   - *Expected*: `claimHoldback` reverts with `PassSlashEligible`.
-     `claimSlashRefund(passId)` then succeeds, sets `status = Slashed`, and
-     transfers `holdbackAmount + sellerBondAmount` exclusively to `pass.funder`
+     `nonce = bundleOpenDigest`. Test (a) valid submission, (b) expired
+     `deadline`, and (c) **term-substitution negative test** where `buyer` and
+     `seller` keep `bundleId` and `grossAmount` identical but change
+     `rateExpiry` (or `termSeconds` / `envelopeHash` on a pass) while reusing
+     `funder`'s original `eip3009Sig`.
+   - *Expected*: (a) Succeeds atomically with `bundle.funder == funder`,
+     `bundle.buyer == buyer`. (b) Reverts `DeadlineExpired` with zero stranded
+     USDC. (c) Reverts `InvalidAuthNonce` with zero USDC moved.
+4. **Two-phase bundle streaming under-usage settlement**:
+   - *Input*: Buyer sends `BundleAuth(phase: "admit", requestId: "req_b1", estimatedMaxCost: "500000")`.
+     Stream completes early with actual cost `120_000`. Seller sends
+     `BundleAck(phase: "bill", actualCost: "120000", requiredCumulative: "120000")`.
+     Buyer finalizes `cumulativeAmount: "120000"` and seller calls `settle`.
+   - *Expected*: Contract settles exactly `120_000` (not `500_000`), reservation
+     is released, and remaining `grossDeposit - 120_000` stays available.
+5. **Exact timestamp slash boundaries (same-epoch pre-purchase and post-deadline)**:
+   - *Setup*: Pass purchased at `startsAt = T0`, `endsAt = T0 + 7 days`,
+     `disputeDeadline = endsAt + 86_400`.
+   - *Input A*: `Verdict.DIFF` recorded at `T0 - 1` (same epoch as `T0`).
+   - *Input B*: `Verdict.DIFF` recorded at `disputeDeadline + 1` (same epoch as
+     `disputeDeadline`).
+   - *Expected*: In both cases, `hasDiffInRange` returns `false`,
+     `claimSlashRefund` reverts `PassNotSlashEligible`, and `claimHoldback`
+     succeeds at `block.timestamp >= disputeDeadline`.
+6. **Later adverse verdict preserves earlier pass refund eligibility**:
+   - *Input*: Pass `p1` covers `[T0, T1]`. `AntseedPassCanaryAudit` records
+     `Verdict.DIFF` at `T_a` with `T0 <= T_a <= T1`. Before `p1` is claimed,
+     a second `Verdict.DIFF` is recorded at `T_b > T1` (and `validUntilEpoch`
+     for the earlier verdict passes).
+   - *Expected*: `passCanaryAudit.hasDiffInRange(agentId, passServiceHash, T0, T1)`
+     still returns `true` (because `T_a` remains in `_diffTimestamps`).
+     `claimHoldback(p1)` reverts `PassSlashEligible`, and `claimSlashRefund(p1)`
+     transfers `holdbackAmount + sellerBondAmount` exclusively to `p1.funder`
      (`buyer` receives `0`).
-5. **Post-expiry slash checkpoint preservation**:
-   - *Input*: Same as Case 4, except a watcher calls `recordSlashCheckpoint`
-     during epoch `39` while `Verdict.DIFF` is live. Later in epoch `41`, the
-     verdict expires (`liveVerdict == NONE`).
-   - *Expected*: `claimHoldback` still reverts with `PassSlashEligible` and
-     `claimSlashRefund` succeeds because `slashCheckpointEpoch` lies in
-     `[startEpoch, endEpoch]`.
-6. **Seller bond lock across active pass lifetime**:
+7. **Seller bond lock across active pass lifetime**:
    - *Input*: Seller deposits `bondBalance = 20_000_000`; active pass reserves
      `sellerBondAmount = 13_775_000` (50% of `$27.55` net on a `$29` pass).
-     Seller calls `withdrawBond(10_000_000)` before `endsAt + DISPUTE_WINDOW`,
-     then `withdrawBond(6_225_000)`.
-   - *Expected*: First call reverts with `BondLocked`. Second call succeeds
-     leaving `bondBalance == 13_775_000 == reservedBond`.
-7. **`AntseedComputePass` `0x` emission isolation**:
+     Seller calls `withdrawBond(10_000_000)` before `disputeDeadline`, then
+     `withdrawBond(6_225_000)`.
+   - *Expected*: First call reverts `BondLocked`. Second call succeeds leaving
+     `bondBalance == 13_775_000 == reservedBond`.
+8. **`AntseedComputePass` `0x` emission isolation**:
    - *Input*: Complete `purchasePass`, `recordUsage`, and `claimHoldback`.
    - *Expected*: `AntseedUsageAccounting` points for `buyer`, `seller`, and
-     `agentId` remain strictly `0` (unchanged from before purchase).
+     `agentId` remain strictly `0`.
 
 ## Security Considerations
 
@@ -761,19 +894,19 @@ the new capabilities and continue routing solely over `SpendingAuth` channels.
   or redirect `claimSlashRefund` away from `funder`. Compromising a `buyer` hot
   wallet limits exposure to remaining usage on already-purchased bundles or
   passes.
-- **Recipient-bound gasless funding**: Using EIP-3009
-  `receiveWithAuthorization` bound to `address(this)` and a purchase-digest
-  `nonce` eliminates stranded-USDC attacks where a separate caller consumes
-  `transferWithAuthorization` ahead of the purchase call.
+- **Recipient- and terms-bound gasless funding**: Using EIP-3009
+  `receiveWithAuthorization` bound to `address(this)` and the full EIP-712
+  purchase digest as `nonce` eliminates both stranded-USDC attacks and
+  buyer/seller term-substitution attacks against a funder's signature.
 - **Burn-and-cancel Sybil griefing**: Non-refundable purchases and
   canary-only slashing prevent single buyers from extracting compute and
   cancelling for pro-rata refunds across fresh Base wallets.
 - **Seller rug and soft-throttling**: The 50% holdback plus equal 50% reserved
   on-chain USDC bond guarantee 100% net-purchase refund solvency through
-  `endsAt + DISPUTE_WINDOW`, while anonymous `AntseedPassCanaryAudit` probes
-  detect offline, throttled, or substituted pass lanes. `claimHoldback` checks
-  the same `_isPassSlashed` predicate so transaction ordering cannot defeat a
-  live adverse verdict.
+  `disputeDeadline`. Append-only timestamped `Verdict.DIFF` history in
+  `AntseedPassCanaryAudit` guarantees adverse verdicts remain provable across
+  exact `[startsAt, disputeDeadline]` intervals even after later verdicts or
+  epoch expiry.
 - **ANTS emission wash-trading**: `AntseedComputePass` MUST NOT be registered
   in `AntseedUsageAccounting.usageRecorders`, so self-buying passes burns 5%
   hard USDC for 0 ANTS. `AntseedPrepaidBundles` accrues points only on signed
