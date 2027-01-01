@@ -84,6 +84,7 @@ those specifications are proposed, debated, and finalized.
 | [8](AIPS/aip-8.md) | Pool Power Cap | Standards Track | Final |
 | [9](AIPS/aip-9.md) | Flat Buyer Reward Weight | Standards Track | Last Call |
 | [10](AIPS/aip-10.md) | Move Weight Penalty | Standards Track | Last Call |
+| [11](AIPS/aip-11.md) | Prepaid Volume Bundles and Flat-Rate Compute Passes | Standards Track | Draft |
 
 ## Validation
 
